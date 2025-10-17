@@ -1,0 +1,427 @@
+﻿---
+id: diagrams
+title: Visual Diagrams & Sequence Flows
+sidebar_position: 2
+---
+
+import Mermaid from '@site/src/components/Mermaid';
+
+# Ola USSD Client - Visual Diagrams & Sequence Flows
+
+## Table of Contents
+
+1. [Overview](#overview)
+2. [System Architecture Diagram](#system-architecture-diagram)
+3. [Complete Request-Response Flow](#complete-request-response-flow)
+4. [Session State Machine](#session-state-machine)
+5. [Menu Navigation Tree](#menu-navigation-tree)
+6. [Database Entity Relationship](#database-entity-relationship)
+7. [API Callback Sequence](#api-callback-sequence)
+8. [Multi-Step Transaction Flow](#multi-step-transaction-flow)
+9. [Error Handling Flow](#error-handling-flow)
+10. [Deployment Architecture](#deployment-architecture)
+
+---
+
+## Overview
+
+This document contains visual diagrams and sequence flows to help understand the Ola USSD Client architecture and data flows.
+
+---
+
+## System Architecture Diagram
+
+<Mermaid chart={`
+flowchart TB
+  user["Mobile User\n(Any Phone)"] -- "USSD (*123#)" --> gateway["USSD Gateway\n(Movitel/MTN/Vodacom)"]
+  gateway -- "HTTP POST /ussd/callback" --> app
+
+  subgraph app[Ola USSD Client]
+    http["HTTP Layer (:8080)\nGET /health\nPOST /ussd/callback"]
+    logic["Business Logic Layer\nMenuService"]
+    session["Session Management\ngetOrCreateSession()\nsaveSession()\nmarkSessionInactive()"]
+    db[("Database (GORM)\nPostgreSQL/SQLite")]
+    http --> logic --> session --> db
+  end
+`} />
+
+---
+
+## Complete Request-Response Flow
+
+<Mermaid chart={`
+sequenceDiagram
+  participant U as User
+  participant G as USSD Gateway
+  participant H as Ola USSD Client
+  participant D as Database
+  
+  U->>G: Dial *123#
+  G->>H: POST /ussd/callback (msisdn, session_id, txn_id, input="")
+  H->>D: getOrCreateSession()
+  D-->>H: NOT FOUND (create)
+  H->>H: processInput -> main menu
+  H-->>G: 200 output=[...], end_session=false
+  G-->>U: Display main menu
+
+  U->>G: input "1"
+  G->>H: POST /ussd/callback (input="1")
+  H->>D: load active session
+  H->>H: handleMainMenu("1") -> account
+  H->>D: save session (current_menu=account)
+  H-->>G: 200 output=account menu, end_session=false
+  G-->>U: Display account menu
+
+  U->>G: input "1"
+  G->>H: POST /ussd/callback (input="1")
+  H->>H: handleAccountMenu -> balance
+  H->>D: markSessionInactive()
+  H-->>G: 200 output=balance, end_session=true
+  G-->>U: Final message
+`} />
+
+### Processing Steps (Summary)
+
+- Gateway sends HTTP POST /ussd/callback with JSON payload
+- Ola Client validates, manages session, and routes business logic
+- Response built and returned; session saved/updated as needed
+- Gateway formats and displays to user
+
+
+Timing:
+  Total Round Trip: ~500ms - 2000ms
+  - Gateway → Ola: 50-200ms
+  - Processing: 50-500ms
+  - Database: 10-100ms
+  - Ola → Gateway: 50-200ms
+  - Display: 100-1000ms
+
+---
+
+## Session State Machine
+
+<Mermaid chart={`
+stateDiagram-v2
+  [*] --> CREATED: POST /ussd/callback (input="")
+  CREATED: is_active=true\ncurrent_menu="main"\nmenu_history=[]
+  CREATED --> NAVIGATING: user input != ""
+  NAVIGATING --> NAVIGATING: end_session=false
+  NAVIGATING --> TERMINATING: end_session=true
+  TERMINATING --> TERMINATED: is_active=false
+  TERMINATED --> [*]
+`} />
+
+
+---
+
+## Menu Navigation Tree
+
+<Mermaid chart={`
+flowchart TB
+  main["Main Menu"]
+  main -- "1" --> account["Account"]
+  main -- "2" --> services["Services"]
+  main -- "3" --> help["Help"]
+  main -- "0" --> exit[[End Session]]
+  services -- "0 (Back)" --> main
+  help -- "0 (Back)" --> main
+`} />
+
+Menu History Tracking:
+
+Example Navigation Path:
+Main → Account → Check Balance
+
+Step 1: At Main Menu
+  current_menu: "main"
+  menu_history: []
+
+Step 2: User selects "1" (Account)
+  Action: addToHistory(session, "main")
+  current_menu: "account"
+  menu_history: ["main"]
+
+Step 3: User selects "1" (Check Balance)
+  Action: Display balance, end session
+  current_menu: "account"
+  menu_history: ["main"]
+  end_session: true
+
+Example Back Navigation:
+Main → Services → Back → Main
+
+Step 1: At Main Menu
+  current_menu: "main"
+  menu_history: []
+
+Step 2: User selects "2" (Services)
+  Action: addToHistory(session, "main")
+  current_menu: "services"
+  menu_history: ["main"]
+
+Step 3: User selects "0" (Back)
+  Action: popFromHistory(session)
+  current_menu: "main"
+  menu_history: []
+
+Legend:
+
+  END SESSION = Session terminates after this action
+
+  input="X" = User input required
+
+  (popHistory) = Remove last menu from history stack
+
+---
+
+## Database Entity Relationship
+
+<Mermaid chart={`
+erDiagram
+  ussd_sessions {
+    BIGINT id PK
+    TIMESTAMP created_at
+    TIMESTAMP updated_at
+    TIMESTAMP deleted_at
+    VARCHAR session_id "UNIQUE NOT NULL"
+    VARCHAR transaction_id "NOT NULL"
+    VARCHAR msisdn "NOT NULL"
+    VARCHAR current_menu "NOT NULL"
+    TEXT menu_history
+    TEXT user_input
+    TEXT session_data
+    BOOLEAN is_active
+  }
+`} />
+### Indexes
+
+- idx_session_id (session_id)
+- idx_transaction_id (transaction_id)
+- idx_msisdn (msisdn)
+- idx_is_active (is_active)
+- idx_created_at (created_at)
+
+
+### Field Relationships
+
+- session_id: Unique per USSD session; provided by gateway; persists across requests; used to retrieve session
+
+- transaction_id: Unique per HTTP request; may change within same session; used for request tracking
+
+- msisdn: User phone number; multiple sessions possible per msisdn; used for user identification
+
+- current_menu: Current menu location; e.g. main, account, services; determines handler routing
+
+- menu_history: Stack of visited menus (JSON), e.g. ["main","account"]; enables back navigation
+
+- session_data: Custom application data (JSON), e.g. `{"key":"value"}`; stores temporary data
+
+- is_active: Session lifecycle flag; true=Active, false=Terminated; filter active sessions
+
+Sample Data:
+| id | session_id | msisdn | current_menu | is_active |
+|----|------------|--------|--------------|-----------|
+| 1  | sess-001   | 25884312345 | main | true |
+| 2  | sess-002   | 25884312345 | account | false |
+| 3  | sess-003   | 25884398765 | services | true |
+
+Queries:
+
+-- Get active session
+SELECT * FROM ussd_sessions
+WHERE session_id = 'sess-001'
+  AND is_active = true;
+
+-- Get user's session history
+SELECT * FROM ussd_sessions
+WHERE msisdn = '258843123456'
+ORDER BY created_at DESC
+LIMIT 10;
+
+-- Clean up old inactive sessions
+DELETE FROM ussd_sessions
+WHERE is_active = false
+  AND created_at < NOW() - INTERVAL '90 days';
+
+-- Count active sessions
+SELECT COUNT(*) FROM ussd_sessions
+WHERE is_active = true;
+
+---
+
+## API Callback Sequence
+
+<Mermaid chart={`
+sequenceDiagram
+  participant G as Gateway
+  participant H as Ola Client
+  participant D as Database
+  participant B as Business API
+  G->>H: POST /ussd/callback (msisdn, session_id, input)
+  H->>D: SELECT session (is_active=true)
+  alt NOT FOUND
+    H->>D: INSERT new session
+  end
+  H->>H: Process input
+  opt Needs external data
+    H->>B: GET /balance?phone=...
+  B-->>H: 200 balance
+  end
+  H->>D: UPDATE session state
+  H-->>G: 200 output, end_session
+`} />
+
+---
+
+## Multi-Step Transaction Flow
+
+<Mermaid chart={`
+flowchart TD
+  A[Dial *123#] --> B[main]
+  B -- "2 Services" --> C[services]
+  C -- "1 Transfer" --> D[transfer_amount]
+  D -- "Enter 100" --> E{Validate amount}
+  E -- OK --> F[Check balance]
+  F -- OK --> G[transfer_recipient]
+  G -- "Enter phone" --> H{Validate phone}
+  H -- OK --> I[transfer_confirm]
+  I -- "Confirm=1" --> J[Process transfer]
+  J --> K[Call Payment API]
+  K --> L[Log transaction]
+  L --> M[Display success]
+  M --> N[[end_session=true]]
+`} />
+
+<Mermaid chart={`
+flowchart TD
+  A[Request Arrives] --> B[Validate Format]
+  B --> C{Valid?}
+  C -- No --> R1[400 Bad Request]
+  C -- Yes --> D[Parse Fields]
+  D --> E{Required Fields?}
+  E -- No --> R2[400 Bad Request]
+  E -- Yes --> F[Query Database]
+  F --> G{DB OK?}
+  G -- No --> R3[500 Internal Error]
+  G -- Yes --> H[Process Business Logic]
+  H --> I{Logic OK?}
+  I -- No --> J[Handle Error Gracefully]
+  I -- Yes --> K[Save Session]
+  K --> L{Save OK?}
+  L -- No --> M[Log Error -> 500]
+  L -- Yes --> N[Return 200 OK]
+  J --> O[Build Error Response end_session=true] --> P[Return 200 with error]
+`} />
+
+
+### Error Response Examples
+
+1. Invalid Request Format (400)
+```json
+{
+  "error": "Invalid request format",
+  "message": "Required fields missing"
+}
+```
+
+2. Database Connection Error (500)
+```json
+{
+  "error": "Internal server error",
+  "message": "Failed to process request"
+}
+```
+
+3. Business Logic Error (200 with error message)
+```json
+{
+  "session_id": "sess-001",
+  "transaction_id": "txn-001",
+  "output": [
+    "Service temporarily unavailable.",
+    "Please try again later."
+  ],
+  "end_session": true
+}
+```
+
+4. User Input Error (200 with retry)
+```json
+{
+  "session_id": "sess-001",
+  "transaction_id": "txn-001",
+  "output": [
+    "Invalid selection.",
+    "Please try again.",
+    "",
+    "1. Option One",
+    "2. Option Two"
+  ],
+  "end_session": false
+}
+```
+
+### Error Recovery Strategy
+
+- Transient Errors (Retry): network timeouts, DB connection lost, external API temporarily down. Action: Retry 2-3 times with backoff.
+- Permanent Errors (Fail Gracefully): invalid data format, authentication failed, resource not found. Action: Return user-friendly message; end session cleanly.
+- User Errors (Allow Retry): invalid input, wrong menu selection, incorrect PIN. Action: Show error, redisplay menu, keep session active.
+
+---
+
+## Deployment Architecture
+
+<Mermaid chart={`
+flowchart TB
+  Internet((Internet)) --> LB["Load Balancer<br/>(Nginx/HAProxy)"]
+  LB --> H1["Ola Client Inst 1 :8080"]
+  LB --> H2["Ola Client Inst 2 :8080"]
+  LB --> H3["Ola Client Inst 3 :8080"]
+  H1 --> DBP[(DB Primary)]
+  H2 --> DBP
+  H3 --> DBP
+  DBP --> REPL1[(Replica Read)]
+  DBP --> REPL2[(Replica Read)]
+`} />
+
+<Mermaid chart={`
+flowchart LR
+  subgraph R1[Region 1 (Primary)]
+    LB1[Load Balancer]
+    H1[Ola Inst 1]:::svc
+    H2[Ola Inst 2]:::svc
+    H3[Ola Inst 3]:::svc
+    DBP[(DB Primary)]
+    LB1 --> H1
+    LB1 --> H2
+    LB1 --> H3
+    H1 --> DBP
+    H2 --> DBP
+    H3 --> DBP
+  end
+  subgraph R2[Region 2 (DR)]
+    DBS[(DB Standby)]
+  end
+  DBP == Replication ==> DBS
+  classDef svc fill:#eef,stroke:#88f;
+`} />
+
+<Mermaid chart={`
+flowchart LR
+  Clients[Ola Clients] -- /metrics --> Prometheus
+  Prometheus --> Grafana
+  Clients -- JSON logs --> Logs[(ELK/Loki)]
+`} />
+
+Key Metrics to Monitor:
+- Request rate (req/s)
+- Response time (p50, p95, p99)
+- Error rate (%)
+- Active sessions
+- Database connections
+- CPU/Memory usage
+
+---
+
+This completes the visual diagrams and sequence flows documentation. Each diagram provides a different perspective on how the Ola USSD Client operates, from high-level architecture to detailed request flows.
+
