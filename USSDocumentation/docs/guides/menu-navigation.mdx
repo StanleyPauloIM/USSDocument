@@ -1,0 +1,819 @@
+﻿---
+id: menu-navigation
+title: Menu Navigation
+sidebar_position: 2
+---
+
+import Mermaid from '@site/src/components/homepagefeatures/mermaid';
+
+# Ola USSD Client - Menu Navigation Guide
+
+## Table of Contents
+
+1. [Overview](#overview)
+2. [Menu Structure](#menu-structure)
+3. [Navigation Flow](#navigation-flow)
+4. [Menu Handlers](#menu-handlers)
+5. [Adding Custom Menus](#adding-custom-menus)
+6. [Best Practices](#best-practices)
+
+## Overview
+
+The Ola USSD Client uses a menu-driven navigation system where users interact through numbered options. This guide explains how the menu system works and how to customize it for your application.
+
+### Key Concepts
+
+- **Menu**: A screen with text and numbered options
+- **Menu Handler**: Function that processes user input for a specific menu
+- **Current Menu**: Tracks which menu the user is viewing
+- **Menu History**: Stack of previously visited menus (enables "back" functionality)
+- **Menu Routing**: Directs requests to the appropriate handler based on current menu
+
+---
+
+## Menu Structure
+
+### Default Menu Hierarchy
+
+<Mermaid chart={`
+flowchart TB
+  main["Main Menu"]
+  main -- "1" --> account["Account"]
+  main -- "2" --> services["Services"]
+  main -- "3" --> help["Help"]
+  main -- "0" --> exit[[End Session]]
+  account -- "0 (Back)" --> main
+  services -- "0 (Back)" --> main
+  help -- "0 (Back)" --> main
+`} />
+
+### Menu State Tracking
+
+Each session tracks:
+
+| Field | Purpose | Example |
+|-------|---------|---------|
+| `current_menu` | Where user currently is | `"account"` |
+| `menu_history` | Where user has been | `["main"]` |
+
+**Navigation Example**:
+```
+Step 1: User at Main Menu
+  current_menu: "main"
+  menu_history: []
+
+Step 2: User selects "1" (Account)
+  current_menu: "account"
+  menu_history: ["main"]
+
+Step 3: User selects "0" (Back)
+  current_menu: "main"
+  menu_history: []
+```
+
+---
+
+## Navigation Flow
+
+### Complete Request Processing Flow
+
+<Mermaid chart={`
+flowchart TD
+  A[POST /ussd/callback] --> B[HTTP Handler]
+  B --> C[MenuService.ProcessInput]
+  C --> D{getOrCreateSession}
+  D -- FOUND --> E[Load session]
+  D -- NOT FOUND --> F[Create session\ncurrent_menu=main]
+  E --> G[Check input]
+  F --> G
+  G -- input="" or main --> H[Return main menu]
+  G -- else --> I[handleMenuNavigation]
+  I --> J[Call specific handler]
+  J --> K[Handler processes input]
+  K --> L[Save session]
+  L --> M{end_session?}
+  M -- true --> N[Mark inactive and return]
+  M -- false --> O[Return and wait for input]
+`} />
+
+---
+
+## Menu Handlers
+
+### Handler Interface
+
+All menu handlers follow this pattern:
+
+```
+Input:
+  - session: Current session object
+  - input: User's selection (string)
+
+Processing:
+  - Validate input
+  - Perform business logic
+  - Update session state
+  - Build response
+
+Output:
+  - USSDResponse object with:
+    - output: Array of text lines
+    - end_session: Boolean flag
+```
+
+---
+
+### 1. Main Menu Handler
+
+**Function**: `handleMainMenu(session, input)`
+
+**Location**: `internal/menu/menu.go`
+
+**Menu Display**:
+```
+Welcome to USSD Service
+1. Account Information
+2. Services
+3. Help
+0. Exit
+```
+
+**Input Processing**:
+
+| Input | Action | Updates |
+|-------|--------|---------|
+| `"1"` | Navigate to Account menu | `current_menu = "account"`<br />`menu_history.push("main")` |
+| `"2"` | Navigate to Services menu | `current_menu = "services"`<br />`menu_history.push("main")` |
+| `"3"` | Navigate to Help menu | `current_menu = "help"`<br />`menu_history.push("main")` |
+| `"0"` | Exit session | `end_session = true` |
+| Other | Show error, redisplay menu | No state change |
+
+**Pseudocode**:
+```javascript
+function handleMainMenu(session, input) {
+  switch(input) {
+    case "1":
+      response.output = getAccountMenu()
+      session.current_menu = "account"
+      addToHistory(session, "main")
+      response.end_session = false
+      break
+
+    case "2":
+      response.output = getServicesMenu()
+      session.current_menu = "services"
+      addToHistory(session, "main")
+      response.end_session = false
+      break
+
+    case "3":
+      response.output = getHelpMenu()
+      session.current_menu = "help"
+      addToHistory(session, "main")
+      response.end_session = false
+      break
+
+    case "0":
+      response.output = ["Thank you for using our service"]
+      response.end_session = true
+      break
+
+    default:
+      response.output = [
+        "Invalid selection. Please try again.",
+        ...getMainMenu()
+      ]
+      response.end_session = false
+  }
+
+  return response
+}
+```
+
+---
+
+### 2. Account Menu Handler
+
+**Function**: `handleAccountMenu(session, input)`
+
+**Menu Display**:
+```
+Account Information
+1. Check Balance
+2. View Profile
+0. Back to Main Menu
+```
+
+**Input Processing**:
+
+| Input | Action | Updates |
+|-------|--------|---------|
+| `"1"` | Display balance, end session | `end_session = true` |
+| `"2"` | Display profile, end session | `end_session = true` |
+| `"0"` | Return to main menu | `current_menu = "main"`<br />`menu_history.pop()` |
+| Other | Show error, redisplay menu | No state change |
+
+**Pseudocode**:
+```javascript
+function handleAccountMenu(session, input) {
+  switch(input) {
+    case "1":
+      // Fetch balance from API or database
+      balance = getAccountBalance(session.msisdn)
+
+      response.output = [
+        "Account Balance for " + session.msisdn,
+        "Current Balance: $" + balance,
+        "",
+        "Thank you for using our service"
+      ]
+      response.end_session = true
+      break
+
+    case "2":
+      // Fetch profile from API or database
+      profile = getUserProfile(session.msisdn)
+
+      response.output = [
+        "User Profile",
+        "Name: " + profile.name,
+        "Account: " + profile.account_number,
+        "",
+        "Thank you for using our service"
+      ]
+      response.end_session = true
+      break
+
+    case "0":
+      response.output = getMainMenu()
+      session.current_menu = "main"
+      popFromHistory(session)
+      response.end_session = false
+      break
+
+    default:
+      response.output = [
+        "Invalid selection. Please try again.",
+        ...getAccountMenu()
+      ]
+      response.end_session = false
+  }
+
+  return response
+}
+```
+
+---
+
+### 3. Services Menu Handler
+
+**Function**: `handleServicesMenu(session, input)`
+
+**Menu Display**:
+```
+Services
+1. Transfer Money
+2. Buy Airtime
+3. Pay Bills
+0. Back to Main Menu
+```
+
+**Input Processing**:
+
+| Input | Action | Updates |
+|-------|--------|---------|
+| `"1"` | Show transfer message, end session | `end_session = true` |
+| `"2"` | Show airtime message, end session | `end_session = true` |
+| `"3"` | Show bills message, end session | `end_session = true` |
+| `"0"` | Return to main menu | `current_menu = "main"`<br />`menu_history.pop()` |
+| Other | Show error, redisplay menu | No state change |
+
+**Note**: In the default implementation, these services show "under maintenance" or "coming soon" messages. You would replace these with actual service implementations.
+
+---
+
+### 4. Help Menu Handler
+
+**Function**: `handleHelpMenu(session, input)`
+
+**Menu Display**:
+```
+Help & Support
+For assistance, call: 1234
+Email: support@example.com
+
+0. Back to Main Menu
+```
+
+**Input Processing**:
+
+| Input | Action | Updates |
+|-------|--------|---------|
+| `"0"` | Return to main menu | `current_menu = "main"`<br />`menu_history.pop()` |
+| Other | Redisplay help menu | No state change |
+
+---
+
+## Adding Custom Menus
+
+### Step-by-Step Guide
+
+Let's add a new "Settings" menu to the application.
+
+#### Step 1: Define Menu Content
+
+**Create menu content function**:
+
+```javascript
+function getSettingsMenu() {
+  return [
+    "Settings",
+    "1. Change Language",
+    "2. Notifications",
+    "3. Privacy",
+    "0. Back to Main Menu"
+  ]
+}
+```
+
+#### Step 2: Add to Main Menu
+
+**Update `handleMainMenu()`**:
+
+```javascript
+function handleMainMenu(session, input) {
+  // Display main menu
+  if (input == "") {
+    return [
+      "Welcome to USSD Service",
+      "1. Account Information",
+      "2. Services",
+      "3. Help",
+      "4. Settings",           // NEW
+      "0. Exit"
+    ]
+  }
+
+  // Handle input
+  switch(input) {
+    // ... existing cases ...
+
+    case "4":                   // NEW
+      response.output = getSettingsMenu()
+      session.current_menu = "settings"
+      addToHistory(session, "main")
+      response.end_session = false
+      break
+  }
+}
+```
+
+#### Step 3: Create Settings Handler
+
+**Create `handleSettingsMenu()`**:
+
+```javascript
+function handleSettingsMenu(session, input) {
+  switch(input) {
+    case "1":
+      // Navigate to language selection
+      response.output = [
+        "Select Language",
+        "1. English",
+        "2. Portuguese",
+        "3. French",
+        "0. Back"
+      ]
+      session.current_menu = "settings_language"
+      addToHistory(session, "settings")
+      response.end_session = false
+      break
+
+    case "2":
+      // Toggle notifications
+      response.output = [
+        "Notifications have been updated",
+        "",
+        "Press 0 to return to main menu"
+      ]
+      response.end_session = true
+      break
+
+    case "3":
+      // Show privacy info
+      response.output = [
+        "Privacy Settings",
+        "Your data is protected.",
+        "",
+        "Press 0 to return to main menu"
+      ]
+      response.end_session = true
+      break
+
+    case "0":
+      // Back to main menu
+      response.output = getMainMenu()
+      session.current_menu = "main"
+      popFromHistory(session)
+      response.end_session = false
+      break
+
+    default:
+      response.output = [
+        "Invalid selection. Please try again.",
+        ...getSettingsMenu()
+      ]
+      response.end_session = false
+  }
+
+  return response
+}
+```
+
+#### Step 4: Add to Menu Router
+
+**Update `handleMenuNavigation()`**:
+
+```javascript
+function handleMenuNavigation(session, input) {
+  let response
+
+  switch(session.current_menu) {
+    case "main":
+      response = handleMainMenu(session, input)
+      break
+
+    case "account":
+      response = handleAccountMenu(session, input)
+      break
+
+    case "services":
+      response = handleServicesMenu(session, input)
+      break
+
+    case "help":
+      response = handleHelpMenu(session, input)
+      break
+
+    case "settings":              // NEW
+      response = handleSettingsMenu(session, input)
+      break
+
+    case "settings_language":     // NEW (sub-menu)
+      response = handleLanguageMenu(session, input)
+      break
+
+    default:
+      // Unknown menu, reset to main
+      response = handleMainMenu(session, "")
+      session.current_menu = "main"
+  }
+
+  return response
+}
+```
+
+#### Step 5: Test Your Menu
+
+```bash
+# Test 1: Access settings from main menu
+curl -X POST http://localhost:8080/ussd/callback \
+  -H "Content-Type: application/json" \
+  -d '{
+    "msisdn": "258843123456",
+    "session_id": "test-001",
+    "transaction_id": "test-txn-001",
+    "input": "4"
+  }'
+
+# Expected Response:
+# {
+#   "output": [
+#     "Settings",
+#     "1. Change Language",
+#     "2. Notifications",
+#     "3. Privacy",
+#     "0. Back to Main Menu"
+#   ],
+#   "end_session": false
+# }
+
+# Test 2: Select an option
+curl -X POST http://localhost:8080/ussd/callback \
+  -H "Content-Type: application/json" \
+  -d '{
+    "msisdn": "258843123456",
+    "session_id": "test-001",
+    "transaction_id": "test-txn-002",
+    "input": "1"
+  }'
+```
+
+---
+
+## Best Practices
+
+### 1. Menu Design Guidelines
+
+**Keep It Simple**:
+- Maximum 4-5 options per menu
+- Use clear, concise labels
+- Consistent numbering (1-9 for options, 0 for back/exit)
+
+**Good Example**:
+```
+Services
+1. Transfer Money
+2. Buy Airtime
+3. Pay Bills
+0. Back
+```
+
+**Bad Example**:
+```
+Our Amazing Services Menu - Select Your Option
+1. Transfer Money Between Your Accounts
+2. Purchase Mobile Airtime or Data Bundles
+3. Pay Your Utility Bills Including Water and Electricity
+4. Check Your Transaction History
+5. Update Your Profile Information
+6. Change Your Security Settings
+7. View Terms and Conditions
+8. Contact Customer Support
+9. Refer a Friend Program
+0. Return to Previous Menu
+```
+
+---
+
+### 2. Text Formatting
+
+**Character Limits**:
+- Most USSD screens support 160-182 characters
+- Break long content into multiple requests if needed
+
+**Line Breaks**:
+```javascript
+// Use empty strings for spacing
+response.output = [
+  "Account Balance",
+  "",                    // Blank line
+  "Balance: $1,234.56",
+  "",                    // Blank line
+  "Thank you"
+]
+```
+
+**Alignment**:
+```javascript
+// Left-aligned (default)
+"1. Option One"
+"2. Option Two"
+
+// Avoid complex formatting (not all phones support it)
+"1. Option One........$10"  // May not display correctly
+```
+
+---
+
+### 3. Error Handling
+
+**Invalid Input**:
+```javascript
+default:
+  response.output = [
+    "Invalid selection. Please try again.",
+    "",
+    ...getCurrentMenu()
+  ]
+  response.end_session = false  // Allow user to retry
+```
+
+**Timeout Handling**:
+```javascript
+// Check session age
+sessionAge = currentTime - session.created_at
+
+if (sessionAge > 5 * 60) {  // 5 minutes
+  response.output = [
+    "Session expired due to inactivity.",
+    "Please dial again to start a new session."
+  ]
+  response.end_session = true
+}
+```
+
+**API Failures**:
+```javascript
+try {
+  balance = getAccountBalance(session.msisdn)
+} catch (error) {
+  response.output = [
+    "Service temporarily unavailable.",
+    "Please try again later.",
+    "",
+    "Press 0 to return to main menu"
+  ]
+  response.end_session = true
+}
+```
+
+---
+
+### 4. Multi-Step Flows
+
+For complex operations like money transfers, use multiple menus:
+
+**Step 1: Enter Amount**
+```
+Transfer Money
+Enter amount:
+[User types: 100]
+
+→ Store in session_data: {"transfer": {"amount": 100}}
+→ Navigate to recipient menu
+```
+
+**Step 2: Enter Recipient**
+```
+Transfer $100 to:
+Enter phone number:
+[User types: 258841234567]
+
+→ Update session_data: {"transfer": {"amount": 100, "to": "258841234567"}}
+→ Navigate to confirmation menu
+```
+
+**Step 3: Confirmation**
+```
+Confirm Transfer
+From: 258843123456
+To: 258841234567
+Amount: $100
+
+1. Confirm
+0. Cancel
+
+→ If "1": Process transfer, end session
+→ If "0": Return to main menu
+```
+
+**Implementation**:
+```javascript
+function handleTransferAmount(session, input) {
+  // Validate input is numeric
+  if (!isNumeric(input)) {
+    return ["Invalid amount. Please enter numbers only."]
+  }
+
+  // Store in session data
+  sessionData = JSON.parse(session.session_data || "{}")
+  sessionData.transfer = { amount: parseFloat(input) }
+  session.session_data = JSON.stringify(sessionData)
+
+  // Navigate to next step
+  session.current_menu = "transfer_recipient"
+  addToHistory(session, "transfer_amount")
+
+  return [
+    "Transfer $" + input + " to:",
+    "Enter phone number:"
+  ]
+}
+```
+
+---
+
+### 5. Internationalization (i18n)
+
+Support multiple languages:
+
+**Approach 1: Language in Session Data**
+```javascript
+function getMainMenu(language) {
+  const menus = {
+    "en": [
+      "Welcome to USSD Service",
+      "1. Account Information",
+      "2. Services",
+      "0. Exit"
+    ],
+    "pt": [
+"Bem-vindo ao Serviço USSD",
+"1. Informações da Conta",
+      "2. ServiÃ§os",
+      "0. Sair"
+    ]
+  }
+
+  return menus[language] || menus["en"]
+}
+
+// Usage
+sessionData = JSON.parse(session.session_data)
+language = sessionData.language || "en"
+response.output = getMainMenu(language)
+```
+
+**Approach 2: Language Selection Menu**
+```
+Welcome / Bem-vindo / Bienvenue
+Select Language:
+1. English
+2. Português
+3. Français
+
+â†’ Store selection in session_data
+â†’ Use throughout session
+```
+
+---
+
+### 6. Analytics & Logging
+
+Track user behavior:
+
+```javascript
+function logMenuAction(session, action, details) {
+  log({
+    timestamp: new Date(),
+    session_id: session.session_id,
+    msisdn: session.msisdn,
+    current_menu: session.current_menu,
+    action: action,
+    details: details
+  })
+}
+
+// Usage
+logMenuAction(session, "menu_view", {menu: "account"})
+logMenuAction(session, "balance_check", {balance: 1234.56})
+logMenuAction(session, "transfer_initiated", {amount: 100, to: "258841234567"})
+```
+
+**Useful Metrics**:
+- Most visited menus
+- Average session duration
+- Common navigation paths
+- Abandonment rates per menu
+- Error frequencies
+
+---
+
+### 7. Security Considerations
+
+**Sensitive Data**:
+```javascript
+// Don't store sensitive data in plain text
+// BAD:
+session.session_data = '{"pin": "1234", "password": "secret"}'
+
+// GOOD: Store tokens/references only
+session.session_data = '{"verified": true, "auth_token": "xyz..."}'
+```
+
+**Input Validation**:
+```javascript
+// Validate all user input
+function handlePINEntry(session, input) {
+  // Check format
+  if (!/^\d{4}$/.test(input)) {
+    return ["Invalid PIN. Must be 4 digits."]
+  }
+
+  // Rate limiting (check session_data for attempt count)
+  sessionData = JSON.parse(session.session_data)
+  attempts = sessionData.pin_attempts || 0
+
+  if (attempts >= 3) {
+    return [
+      "Too many failed attempts.",
+      "Account locked. Contact support."
+    ]
+  }
+
+  // Verify PIN
+  if (!verifyPIN(session.msisdn, input)) {
+    sessionData.pin_attempts = attempts + 1
+    session.session_data = JSON.stringify(sessionData)
+
+    return ["Incorrect PIN. Try again."]
+  }
+
+  // Success
+  sessionData.verified = true
+  sessionData.pin_attempts = 0
+  session.session_data = JSON.stringify(sessionData)
+
+  return ["PIN verified successfully"]
+}
+```
+
+---
+
+## Next Steps
+
+- **[Integration Examples](../examples/integration-examples)** - See complete real-world scenarios
+- **[Session Management Guide](./session-management)** - Deep dive into session handling
+- **[API Reference](../reference/api-reference)** - Complete endpoint documentation
+

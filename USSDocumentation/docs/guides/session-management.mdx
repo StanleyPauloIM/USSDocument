@@ -1,0 +1,668 @@
+﻿---
+id: session-management
+title: Session Management
+sidebar_position: 3
+---
+
+import Mermaid from '@site/src/components/homepagefeatures/mermaid';
+
+# Ola USSD Client - Session Management Guide
+
+## Table of Contents
+
+1. [Overview](#overview)
+2. [Session Lifecycle](#session-lifecycle)
+3. [Database Schema](#database-schema)
+4. [Session Operations](#session-operations)
+5. [Session States](#session-states)
+6. [Data Persistence](#data-persistence)
+7. [Best Practices](#best-practices)
+
+## Overview
+
+Session management is the core of USSD functionality. Unlike web sessions that use cookies, USSD sessions are tracked server-side using a unique `session_id` provided by the gateway. This guide explains how the Ola USSD Client manages session state across multiple user interactions.
+
+### Key Concepts
+
+- **Session**: A complete user interaction from dial-in to session termination
+- **Session ID**: Unique identifier that persists across all requests in a session
+- **Transaction ID**: Unique identifier per request (may change within a session)
+- **Current Menu**: Tracks which menu the user is currently viewing
+- **Menu History**: Stack of previously visited menus for back navigation
+- **Session Data**: JSON field for storing custom application data
+
+---
+
+## Session Lifecycle
+
+### Complete Session Flow Diagram
+
+<Mermaid chart={`
+sequenceDiagram
+  participant G as Gateway
+  participant H as Ola Client
+  participant D as Database
+
+  G->>H: POST /ussd/callback {input:""}
+  H->>D: getOrCreateSession()
+  D-->>H: NOT FOUND -> create
+  H-->>G: main menu (end_session=false)
+
+  G->>H: POST /ussd/callback {input:"1"}
+  H->>D: load session
+  H->>H: handleMainMenu("1") -> account
+  H->>D: save session (current_menu=account)
+  H-->>G: account menu (end_session=false)
+
+  G->>H: POST /ussd/callback {input:"1"}
+  H->>H: handleAccountMenu -> balance
+  H->>D: mark inactive
+  H-->>G: final message (end_session=true)
+`} />
+
+### Phase 2: Session Maintenance (User navigates menus)
+
+User enters "1"
+
+Gateway sends POST /ussd/callback:
+```json
+{
+  "msisdn": "258843123456",
+  "session_id": "gw-sess-001",
+  "transaction_id": "gw-txn-002",
+  "input": "1"
+}
+```
+- Load or create session in database
+- Update transaction_id as needed
+- Route input based on current_menu
+- Example: selecting 1 at main sets current_menu=account and pushes "main" to history
+      â”‚
+      â–¼
+Save updated session
+Response: Account menu displayed
+      â”‚
+      â–¼
+User enters "1" (Check Balance)
+      â”‚
+      â–¼
+(Process repeats with new transaction_id)
+
+
+### Phase 3: Session Termination
+
+User enters "1" (Check Balance)
+      â”‚
+      â–¼
+Gateway sends POST /ussd/callback:
+```json
+{
+  "msisdn": "258843123456",
+  "session_id": "gw-sess-001",
+  "transaction_id": "gw-txn-003",
+  "input": "1"
+}
+```
+- Load existing session
+- handleAccountMenu("1") displays balance and sets end_session=true
+      â”‚
+      â–¼
+- Mark session as inactive in database
+      â”‚
+      â–¼
+Response: Final message with end_session: true
+
+Gateway displays final message and closes session.
+
+User must dial *123# again to start a new session.
+
+---
+
+## Database Schema
+
+### Table: `ussd_sessions`
+
+```sql
+CREATE TABLE ussd_sessions (
+  -- Primary Key & Timestamps
+  id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+  created_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  deleted_at         TIMESTAMP NULL,
+
+  -- Session Identifiers
+  session_id         VARCHAR(255) UNIQUE NOT NULL,
+  transaction_id     VARCHAR(255) NOT NULL,
+  msisdn             VARCHAR(20) NOT NULL,
+
+  -- Navigation State
+  current_menu       VARCHAR(50) NOT NULL DEFAULT 'main',
+  menu_history       TEXT,                    -- JSON array: ["main", "account"]
+  user_input         TEXT,                    -- Last user input
+
+  -- Custom Data
+  session_data       TEXT,                    -- JSON object: {"key": "value"}
+
+  -- Session Control
+  is_active          BOOLEAN DEFAULT TRUE,
+
+  -- Indexes for Performance
+  INDEX idx_session_id (session_id),
+  INDEX idx_transaction_id (transaction_id),
+  INDEX idx_msisdn (msisdn),
+  INDEX idx_is_active (is_active),
+  INDEX idx_created_at (created_at)
+);
+```
+
+### Field Descriptions
+
+| Field | Type | Null | Default | Description |
+|-------|------|------|---------|-------------|
+| `id` | BIGINT | NO | AUTO | Primary key, auto-increment |
+| `created_at` | TIMESTAMP | NO | NOW() | When session was created |
+| `updated_at` | TIMESTAMP | NO | NOW() | Last update timestamp (auto-updated) |
+| `deleted_at` | TIMESTAMP | YES | NULL | Soft delete timestamp (GORM convention) |
+| `session_id` | VARCHAR(255) | NO | - | Unique session identifier from gateway |
+| `transaction_id` | VARCHAR(255) | NO | - | Current transaction identifier |
+| `msisdn` | VARCHAR(20) | NO | - | User's phone number |
+| `current_menu` | VARCHAR(50) | NO | 'main' | Current menu location |
+| `menu_history` | TEXT | YES | NULL | JSON array of visited menus |
+| `user_input` | TEXT | YES | NULL | Last input received from user |
+| `session_data` | TEXT | YES | NULL | JSON object for custom application data |
+| `is_active` | BOOLEAN | NO | TRUE | Whether session is active |
+
+### Indexes
+
+| Index Name | Column(s) | Purpose |
+|------------|-----------|---------|
+| `idx_session_id` | session_id | Fast session lookup by session_id (most common query) |
+| `idx_transaction_id` | transaction_id | Transaction tracking and debugging |
+| `idx_msisdn` | msisdn | User history lookup, analytics |
+| `idx_is_active` | is_active | Filter active vs inactive sessions |
+| `idx_created_at` | created_at | Chronological queries, cleanup jobs |
+
+---
+
+## Session Operations
+
+### 1. Session Retrieval / Creation
+
+**Function**: `getOrCreateSession(request)`
+
+**Logic Flow**:
+
+<Mermaid chart={`
+flowchart TD
+  A[Input: session_id, transaction_id, msisdn, input] --> B[Query ussd_sessions\nWHERE session_id = ? AND is_active = true]
+  B -- FOUND --> C[Load session\nUpdate transaction_id\nReturn existing session]
+  B -- NOT FOUND --> D[Create new session\ncurrent_menu=main\nmenu_history empty\nsession_data empty\nis_active=true]
+  D --> E[INSERT INTO ussd_sessions]
+  E --> F[Return new session]
+`} />
+
+**Code Reference**: `internal/menu/menu.go` (approx. line 50-100)
+
+**Example Query (PostgreSQL)**:
+```sql
+-- Check for existing session
+SELECT id, created_at, updated_at, deleted_at,
+       session_id, transaction_id, msisdn,
+       current_menu, menu_history, user_input,
+       session_data, is_active
+FROM ussd_sessions
+WHERE session_id = 'gw-sess-001'
+  AND is_active = true
+LIMIT 1;
+```
+
+**Example Insert (New Session)**:
+```sql
+INSERT INTO ussd_sessions (
+  session_id, transaction_id, msisdn,
+  current_menu, menu_history, session_data,
+  is_active, created_at, updated_at
+) VALUES (
+  'gw-sess-001',
+  'gw-txn-001',
+  '258843123456',
+  'main',
+  '[]',
+  '{}',
+  true,
+  CURRENT_TIMESTAMP,
+  CURRENT_TIMESTAMP
+);
+```
+
+---
+
+### 2. Session Update
+
+**Function**: `SaveSession(session)`
+
+**Logic Flow**:
+```
+Input: Modified session object
+
+Step 1: Validate session object
+â”œâ”€ Check session_id is not empty
+â”œâ”€ Check msisdn is not empty
+â””â”€ Check transaction_id is not empty
+
+Step 2: Update database
+â”œâ”€ UPDATE ussd_sessions
+â”œâ”€ SET transaction_id = ?,
+â”‚       current_menu = ?,
+â”‚       menu_history = ?,
+â”‚       user_input = ?,
+â”‚       session_data = ?,
+â”‚       is_active = ?,
+â”‚       updated_at = CURRENT_TIMESTAMP
+â””â”€ WHERE session_id = ?
+
+Step 3: Check result
+â”œâ”€ If rows_affected = 0: Log warning
+â””â”€ If rows_affected > 0: Success
+
+Output: Updated session
+```
+
+**Example Query**:
+```sql
+UPDATE ussd_sessions
+SET transaction_id = 'gw-txn-002',
+    current_menu = 'account',
+    menu_history = '["main"]',
+    user_input = '1',
+    is_active = true,
+    updated_at = CURRENT_TIMESTAMP
+WHERE session_id = 'gw-sess-001';
+```
+
+---
+
+### 3. Session Termination
+
+**Function**: `MarkSessionInactive(session)`
+
+**Logic Flow**:
+```
+Input: Session object
+
+Step 1: Set session flag
+â””â”€ session.IsActive = false
+
+Step 2: Save to database
+â””â”€ UPDATE ussd_sessions
+   SET is_active = false,
+       updated_at = CURRENT_TIMESTAMP
+   WHERE session_id = ?
+
+Output: Session marked inactive
+```
+
+**Important Notes**:
+- Session record is **NOT deleted**
+- Historical data retained for:
+  - Audit trails
+  - Analytics
+  - Debugging
+  - User behavior analysis
+- Inactive sessions ignored in future queries (WHERE is_active = true)
+
+**Example Query**:
+```sql
+UPDATE ussd_sessions
+SET is_active = false,
+    updated_at = CURRENT_TIMESTAMP
+WHERE session_id = 'gw-sess-001';
+```
+
+---
+
+### 4. Menu History Management
+
+#### Adding to History
+
+**Function**: `addToHistory(session, menu_name)`
+
+**Purpose**: Record the current menu before navigating away
+
+**Logic Flow**:
+```
+Input: session, menu_name (e.g., "main")
+
+Step 1: Parse current history
+â”œâ”€ Unmarshal session.MenuHistory from JSON
+â””â”€ Result: array of strings (e.g., ["main"])
+
+Step 2: Append new menu
+â”œâ”€ Append menu_name to array
+â””â”€ Result: ["main", "account"]
+
+Step 3: Save back to session
+â”œâ”€ Marshal array back to JSON
+â””â”€ session.MenuHistory = '["main", "account"]'
+
+Output: Updated session with new history
+```
+
+**Example**:
+```
+Before Navigation:
+  current_menu: "main"
+  menu_history: "[]"
+
+User selects option 1 â†’ Navigate to "account"
+
+addToHistory(session, "main")
+
+After Navigation:
+  current_menu: "account"
+  menu_history: '["main"]'
+```
+
+#### Removing from History (Back Navigation)
+
+**Function**: `popFromHistory(session)`
+
+**Purpose**: Remove last menu when user goes back
+
+**Logic Flow**:
+```
+Input: session
+
+Step 1: Parse current history
+â”œâ”€ Unmarshal session.MenuHistory from JSON
+â””â”€ Result: array (e.g., ["main", "account"])
+
+Step 2: Check if history is empty
+â”œâ”€ If empty: Return (nothing to pop)
+â””â”€ If not empty: Continue
+
+Step 3: Pop last menu
+â”œâ”€ Get last element: "account"
+â”œâ”€ Set session.CurrentMenu = "account"
+â””â”€ Remove last element from array
+
+Step 4: Save updated history
+â”œâ”€ Marshal remaining array to JSON
+â””â”€ session.MenuHistory = '["main"]'
+
+Output: Session with updated menu and history
+```
+
+**Example**:
+```
+Before Back Navigation:
+  current_menu: "services"
+  menu_history: '["main", "account"]'
+
+User selects option 0 (Back)
+
+popFromHistory(session)
+
+After Back Navigation:
+  current_menu: "account"
+  menu_history: '["main"]'
+```
+
+---
+
+## Session States
+
+### State Diagram
+
+<Mermaid chart={`
+stateDiagram-v2
+  [*] --> CREATED: input=""
+  CREATED --> ACTIVE: user input
+  ACTIVE --> ACTIVE: end_session=false
+  ACTIVE --> TERMINATED: end_session=true
+  TERMINATED --> [*]
+`} />
+
+
+### State Properties
+
+| State | is_active | current_menu | Description |
+|-------|-----------|--------------|-------------|
+| **CREATED** | true | "main" | Session just created, showing main menu |
+| **ACTIVE** | true | varies | User navigating through menus |
+| **TERMINATED** | false | varies | Session ended, final message displayed |
+| **ARCHIVED** | false | varies | Inactive session kept for records |
+
+---
+
+## Data Persistence
+
+### Custom Session Data Storage
+
+The `session_data` field is a JSON text field for storing custom application data.
+
+**Use Cases**:
+- Store temporary data between requests
+- Cache API responses
+- Track multi-step form inputs
+- Store user preferences
+- Maintain transaction state
+
+**Example 1: Storing User Information**
+```json
+{
+  "user": {
+    "name": "John Doe",
+    "account_number": "12345678",
+    "balance": 1234.56
+  },
+  "last_transaction_date": "2024-01-15"
+}
+```
+
+**Example 2: Multi-Step Form**
+```json
+{
+  "transfer": {
+    "step": 2,
+    "from_account": "12345678",
+    "to_account": "87654321",
+    "amount": null,
+    "pin": null
+  }
+}
+```
+
+**Example 3: Feature Flags**
+```json
+{
+  "features": {
+    "show_balance": true,
+    "allow_transfers": false,
+    "maintenance_mode": false
+  }
+}
+```
+
+### Working with Session Data (Pseudocode)
+
+**Writing Data**:
+```javascript
+// Parse existing data
+sessionData = JSON.parse(session.session_data || "{}")
+
+// Add new data
+sessionData.user = {
+  name: "John Doe",
+  balance: 1234.56
+}
+
+// Save back to session
+session.session_data = JSON.stringify(sessionData)
+saveSession(session)
+```
+
+**Reading Data**:
+```javascript
+// Parse session data
+sessionData = JSON.parse(session.session_data || "{}")
+
+// Access data
+if (sessionData.user) {
+  userName = sessionData.user.name
+  balance = sessionData.user.balance
+}
+```
+
+---
+
+## Best Practices
+
+### 1. Session Timeout Handling
+
+**Problem**: User abandons session without completing
+
+**Solution**: Implement background cleanup job
+
+```sql
+-- Find abandoned sessions (inactive for 30+ minutes)
+SELECT * FROM ussd_sessions
+WHERE is_active = true
+  AND updated_at < NOW() - INTERVAL '30 minutes';
+
+-- Mark as inactive
+UPDATE ussd_sessions
+SET is_active = false
+WHERE is_active = true
+  AND updated_at < NOW() - INTERVAL '30 minutes';
+```
+
+**Recommended Timeout**: 5-30 minutes (configurable)
+
+---
+
+### 2. Data Cleanup
+
+**Problem**: Database grows with old sessions
+
+**Solution**: Archive or delete old inactive sessions
+
+```sql
+-- Delete sessions older than 90 days
+DELETE FROM ussd_sessions
+WHERE is_active = false
+  AND created_at < NOW() - INTERVAL '90 days';
+
+-- Or soft delete (if using GORM)
+UPDATE ussd_sessions
+SET deleted_at = CURRENT_TIMESTAMP
+WHERE is_active = false
+  AND created_at < NOW() - INTERVAL '90 days'
+  AND deleted_at IS NULL;
+```
+
+**Recommended Retention**: 30-90 days
+
+---
+
+### 3. Performance Optimization
+
+**Indexing**:
+- Always index `session_id` (primary lookup)
+- Index `is_active` (filter inactive sessions)
+- Index `msisdn` (user analytics)
+
+**Query Optimization**:
+```sql
+-- Good: Uses indexes
+SELECT * FROM ussd_sessions
+WHERE session_id = 'gw-sess-001'
+  AND is_active = true;
+
+-- Bad: Full table scan
+SELECT * FROM ussd_sessions
+WHERE menu_history LIKE '%main%';
+```
+
+---
+
+### 4. Concurrent Session Handling
+
+**Problem**: User initiates multiple sessions (rare but possible)
+
+**Solution**: Allow multiple active sessions per MSISDN
+
+```sql
+-- Find all active sessions for a user
+SELECT * FROM ussd_sessions
+WHERE msisdn = '258843123456'
+  AND is_active = true
+ORDER BY created_at DESC;
+```
+
+**Alternative**: Terminate old sessions when new one starts
+
+```sql
+-- Mark old sessions inactive when new session created
+UPDATE ussd_sessions
+SET is_active = false
+WHERE msisdn = '258843123456'
+  AND is_active = true
+  AND session_id != 'new-session-id';
+```
+
+---
+
+### 5. Logging Best Practices
+
+**What to Log**:
+- Session creation (session_id, msisdn, timestamp)
+- Menu transitions (from â†’ to)
+- Session termination (reason, duration)
+- Errors (with full context)
+
+**Example Log Entries**:
+```
+[INFO] Session created: session_id=gw-sess-001 msisdn=258843123456
+[INFO] Menu transition: session_id=gw-sess-001 from=main to=account
+[INFO] Session terminated: session_id=gw-sess-001 duration=45s reason=user_completed
+[ERROR] Session error: session_id=gw-sess-001 error="database connection failed"
+```
+
+---
+
+### 6. Error Recovery
+
+**Scenario 1: Database Connection Lost**
+```
+Request arrives â†’ DB unavailable â†’ Response?
+
+Solution: Return error with retry instructions
+{
+  "output": [
+    "Service temporarily unavailable.",
+    "Please try again in a moment."
+  ],
+  "end_session": true
+}
+```
+
+**Scenario 2: Corrupted Session Data**
+```
+Session retrieved â†’ menu_history invalid JSON â†’ Response?
+
+Solution: Reset to main menu
+{
+  "current_menu": "main",
+  "menu_history": "[]"
+}
+```
+
+---
+
+## Next Steps
+
+- **[Menu Navigation Guide](./menu-navigation)** - Learn how to customize menus
+- **[Integration Examples](../examples/integration-examples)** - See real-world scenarios
+- **[API Reference](../reference/api-reference)** - Complete endpoint documentation
+
